@@ -18,15 +18,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  # Building and deploying are separate jobs: when deploy-pages runs right after
+  # upload-pages-artifact in the same job, its artifact lookup can come back empty
+  # (actions/deploy-pages#451).
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+    outputs:
+      built: ${{ steps.check.outputs.built }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
       - run: npm ci
@@ -36,10 +38,29 @@ jobs:
         if: always()
         run: |
           echo '<!doctype html><title>AWS list prices for the AWS cost approval plugin</title><p>Daily AWS on-demand list prices by region, built from the public AWS price lists. See <a href="prices/v1/index.json">prices/v1/index.json</a>.</p>' > site/index.html
-      - uses: actions/upload-pages-artifact@v3
-        if: always() && hashFiles('site/prices/v1/index.json') != ''
+      - id: check
+        if: always()
+        run: echo "built=${{ hashFiles('site/prices/v1/index.json') != '' }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-pages-artifact@v5
+        if: always() && steps.check.outputs.built == 'true'
         with:
           path: site
+
+  publish:
+    needs: build
+    if: always() && needs.build.outputs.built == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url || steps.retry.outputs.page_url }}
+    steps:
       - id: deploy
-        if: always() && hashFiles('site/prices/v1/index.json') != ''
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+      # The artifact list can still lag; one more try a minute later.
+      - if: steps.deploy.outcome == 'failure'
+        run: sleep 60
+      - id: retry
+        if: steps.deploy.outcome == 'failure'
+        uses: actions/deploy-pages@v5
